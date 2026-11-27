@@ -477,11 +477,25 @@ def convert_graph_to_fp16(
     node_block_list: list[str] | None = None,
     use_symbolic_shape_infer: bool = False,
     check_custom_domain: bool = False,
+    keep_io_types: bool = True,
 ) -> tuple[onnx.ModelProto, int]:
-    """Convert internal compute to FP16 and verify immutable model contracts."""
+    """Convert internal compute to FP16 and verify immutable model contracts.
+
+    keep_io_types=False also converts every FP32 public input/output to FP16.
+    """
     from onnxruntime.transformers.onnx_model import OnnxModel
 
     original_interface = graph_interface(model)
+    if keep_io_types:
+        expected_interface = original_interface
+    else:
+        expected_interface = {
+            side: tuple(
+                (name, TensorProto.FLOAT16 if elem_type == TensorProto.FLOAT else elem_type, shape)
+                for name, elem_type, shape in entries
+            )
+            for side, entries in original_interface.items()
+        }
     original_initializer_names = tuple(item.name for item in model.graph.initializer)
     original_initializer_types = {
         item.name: item.data_type for item in model.graph.initializer
@@ -490,7 +504,7 @@ def convert_graph_to_fp16(
 
     wrapped_model = OnnxModel(model)
     wrapped_model.convert_float_to_float16(
-        keep_io_types=True,
+        keep_io_types=keep_io_types,
         force_fp16_initializers=force_fp16_initializers,
         use_symbolic_shape_infer=use_symbolic_shape_infer,
         max_finite_val=32767.0,
@@ -504,7 +518,7 @@ def convert_graph_to_fp16(
     wrapped_model.topological_sort()
     converted = wrapped_model.model
 
-    if graph_interface(converted) != original_interface:
+    if graph_interface(converted) != expected_interface:
         raise RuntimeError("FP16 conversion changed the public graph interface")
     if tuple(item.name for item in converted.graph.initializer) != original_initializer_names:
         raise RuntimeError("FP16 conversion changed initializer names or ordering")

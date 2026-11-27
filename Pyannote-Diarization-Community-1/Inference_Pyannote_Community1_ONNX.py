@@ -1,9 +1,11 @@
 import argparse
 import hashlib
 import json
+import math
 import sys
 import time
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -30,15 +32,18 @@ TEST_AUDIO = Path(model_audio_path("pyannote_community1"))
 # ONNX Runtime settings. An empty provider list explicitly selects CPU.
 ORT_ACCELERATE_PROVIDERS = []
 ORT_LOG = False
-MAX_THREADS = 0
+MAX_THREADS = 1
 DEVICE_ID = 0
 DISABLE_CPU_EP_FALLBACK = False  # Dynamic shape/control nodes require CPU EP.
-CPU_DISABLE_MATMUL_ADD_FUSION = True
-CPU_DISABLE_NCHWC = True
-CPU_EXTRA_DISABLED_OPTIMIZERS = [
+CPU_DISABLE_MATMUL_ADD_FUSION = False
+CPU_DISABLE_NCHWC = False
+CPU_EXTRA_DISABLED_OPTIMIZERS: list[str] = []
+CPU_FP16_DISABLED_OPTIMIZERS = (
+    "MatMulAddFusion",
+    "NchwcTransformer",
     "ConvAddActivationFusion",
     "MatmulTransposeFusion",
-]
+)
 
 # Diarization settings.
 NUM_SPEAKERS = None
@@ -50,6 +55,7 @@ FALLBACK_FINITE_BLOCK_ROWS = 4096
 JSON_PATH = None
 RTTM_PATH = None
 EXCLUSIVE_RTTM_PATH = None
+AHC_BACKEND = "auto"  # ["auto", "onnx", "scipy"]
 
 METADATA_KEY = "pyannote.community1"
 MODEL_ID = "pyannote/speaker-diarization-community-1"
@@ -57,12 +63,20 @@ MODEL_NAMES = {
     "frontend": "segmentation_embedding.onnx",
     "backend": "vbx_clustering_diarization.onnx",
 }
+OPTIONAL_MODEL_NAMES = {
+    "ahc": "ahc_initial_clustering.onnx",
+}
+ALL_MODEL_NAMES = {
+    **MODEL_NAMES,
+    **OPTIONAL_MODEL_NAMES,
+}
 PCM16_SCALE = np.float32(1.0 / 32768.0)
 _ORT_AUDIO_DTYPES = {
     "tensor(float16)": np.float16,
     "tensor(float)": np.float32,
     "tensor(int16)": np.int16,
 }
+_FLOAT_TYPES = ("tensor(float)", "tensor(float16)")
 _ORT_TENSOR_DTYPES = {
     **_ORT_AUDIO_DTYPES,
     "tensor(bool)": np.bool_,
@@ -129,6 +143,24 @@ class DiarizationResult:
         }
 
 
+def unique_metadata_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate metadata key: {key}")
+        result[key] = value
+    return result
+
+
+def metadata_count(metadata: dict, key: str, minimum: int = 1) -> int:
+    value = metadata[key]
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
+        raise ValueError(f"{key}: expected an exact numeric count")
+    if not minimum <= value <= np.iinfo(np.int32).max or int(value) != value:
+        raise ValueError(f"{key}: invalid count")
+    return int(value)
+
+
 def read_metadata(session: ort.InferenceSession, component: str) -> dict:
     raw = session.get_modelmeta().custom_metadata_map.get(METADATA_KEY)
     if raw is None:
@@ -137,7 +169,7 @@ def read_metadata(session: ort.InferenceSession, component: str) -> dict:
             "Re-export it with Export_Pyannote_Community1.py."
         )
     try:
-        metadata = json.loads(raw)
+        metadata = json.loads(raw, parse_float=Decimal, object_pairs_hook=unique_metadata_pairs)
     except json.JSONDecodeError as error:
         raise ValueError(f"Invalid {component} model metadata: {error}") from error
     if metadata.get("component") != component:
@@ -149,9 +181,9 @@ def read_metadata(session: ort.InferenceSession, component: str) -> dict:
             f"Unexpected model_id in {component} metadata: "
             f"{metadata.get('model_id')!r}."
         )
-    if int(metadata.get("format_version", 0)) < 3:
+    if type(metadata.get("format_version")) is not int or metadata["format_version"] != 5:
         raise ValueError(
-            f"{component} is a legacy host-pipeline model; re-export format v3."
+            f"{component} requires the supported format-5 model contract."
         )
     return metadata
 
@@ -172,7 +204,7 @@ def read_package_metadata(model_dir: Path) -> tuple[Path, dict]:
             "Re-export with Export_Pyannote_Community1.py."
         )
     session = ort.InferenceSession(
-        str(metadata_path), providers=["CPUExecutionProvider"]
+        str(metadata_path), create_session_options(["CPUExecutionProvider"]), providers=["CPUExecutionProvider"]
     )
     try:
         manifest = parse_community1_metadata(
@@ -191,13 +223,14 @@ def validate_package_metadata(
     component_metadata: dict[str, dict],
 ) -> None:
     models = manifest["models"]
-    if set(models) != set(MODEL_NAMES):
+    allowed_sets = (set(MODEL_NAMES), set(ALL_MODEL_NAMES))
+    if set(models) not in allowed_sets:
         raise ValueError(
             f"Community-1 metadata describes {sorted(models)}, expected "
-            f"{sorted(MODEL_NAMES)}."
+            f"{sorted(MODEL_NAMES)} or {sorted(ALL_MODEL_NAMES)}."
         )
-    for component, path in model_paths.items():
-        details = models[component]
+    for component, details in models.items():
+        path = model_paths[component]
         if details.get("file") != path.name:
             raise ValueError(
                 f"Community-1 {component} filename mismatch: "
@@ -219,7 +252,7 @@ def validate_package_metadata(
 
 
 def resolve_model_path(model_dir: Path, component: str) -> Path:
-    path = model_dir / MODEL_NAMES[component]
+    path = model_dir / ALL_MODEL_NAMES[component]
     if path.is_file():
         return path
     raise FileNotFoundError(
@@ -298,7 +331,7 @@ def resolve_providers(
 
 def create_session_options(providers: list[str]) -> ort.SessionOptions:
     options = ort.SessionOptions()
-    options.log_severity_level = 0 if ORT_LOG else 4
+    options.log_severity_level = 0 if ORT_LOG else 2
     options.log_verbosity_level = 4
     options.inter_op_num_threads = MAX_THREADS
     options.intra_op_num_threads = MAX_THREADS
@@ -306,8 +339,8 @@ def create_session_options(providers: list[str]) -> ort.SessionOptions:
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     entries = {
         "session.set_denormal_as_zero": "1",
-        "session.intra_op.allow_spinning": "1",
-        "session.inter_op.allow_spinning": "1",
+        "session.intra_op.allow_spinning": "0",
+        "session.inter_op.allow_spinning": "0",
         "session.enable_quant_qdq_cleanup": "1",
         "session.use_device_allocator_for_initializers": "1",
         "session.graph_optimizations_loop_level": "2",
@@ -329,7 +362,52 @@ def create_run_options() -> ort.RunOptions:
     return options
 
 
-def disabled_optimizers(providers: list[str]) -> list[str] | None:
+def _iter_graphs(graph):
+    yield graph
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.type == attr.GRAPH:
+                yield from _iter_graphs(attr.g)
+            elif attr.type == attr.GRAPHS:
+                for child in attr.graphs:
+                    yield from _iter_graphs(child)
+
+
+def _model_uses_float16(path: Path) -> bool:
+    import onnx
+
+    fp16_type = onnx.TensorProto.FLOAT16
+    model = onnx.load(str(path), load_external_data=False)
+    raw = {item.key: item.value for item in model.metadata_props}.get(METADATA_KEY)
+    if raw is not None:
+        try:
+            parsed = json.loads(raw, object_pairs_hook=unique_metadata_pairs)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("internal_precision") == "float16":
+            return True
+    for graph in _iter_graphs(model.graph):
+        for initializer in graph.initializer:
+            if initializer.data_type == fp16_type:
+                return True
+        for collection in (graph.input, graph.output, graph.value_info):
+            for value_info in collection:
+                if value_info.type.tensor_type.elem_type == fp16_type:
+                    return True
+        for node in graph.node:
+            for attr in node.attribute:
+                if attr.type == onnx.AttributeProto.TENSOR and attr.t.data_type == fp16_type:
+                    return True
+                if attr.type == onnx.AttributeProto.TENSORS and any(
+                    tensor.data_type == fp16_type for tensor in attr.tensors
+                ):
+                    return True
+    return False
+
+
+def disabled_optimizers(
+    providers: list[str], path: Path | None = None
+) -> list[str] | None:
     if set(providers) != {"CPUExecutionProvider"}:
         return None
     disabled = []
@@ -338,6 +416,10 @@ def disabled_optimizers(providers: list[str]) -> list[str] | None:
     if CPU_DISABLE_NCHWC:
         disabled.append("NchwcTransformer")
     disabled.extend(CPU_EXTRA_DISABLED_OPTIMIZERS)
+    if path is not None and _model_uses_float16(path):
+        for name in CPU_FP16_DISABLED_OPTIMIZERS:
+            if name not in disabled:
+                disabled.append(name)
     return disabled or None
 
 
@@ -351,7 +433,7 @@ def create_session(
         sess_options=create_session_options(providers),
         providers=providers,
         provider_options=provider_options,
-        disabled_optimizers=disabled_optimizers(providers),
+        disabled_optimizers=disabled_optimizers(providers, path),
     )
 
 
@@ -516,11 +598,15 @@ def run_iobinding(
     return binding.get_outputs()
 
 
-def initialize_clusters(normalized: np.ndarray) -> np.ndarray:
+def initialize_clusters(normalized: np.ndarray, threshold: np.float32) -> np.ndarray:
     from scipy.cluster.hierarchy import fcluster, linkage
 
-    dendrogram = linkage(normalized, method="centroid", metric="euclidean")
-    initial = fcluster(dendrogram, 0.6, criterion="distance")
+    dendrogram = linkage(
+        normalized.astype(np.float32, copy=False),
+        method="centroid",
+        metric="euclidean",
+    )
+    initial = fcluster(dendrogram, float(threshold), criterion="distance")
     initial -= 1
     return np.ascontiguousarray(initial, dtype=np.int32)
 
@@ -650,14 +736,21 @@ def label_turns(
 
 
 class Community1DevicePipeline:
+    FRONTEND_INPUTS = [
+        "waveform_hop",
+        "valid_samples",
+        "state_in",
+    ]
     FRONTEND_OUTPUTS = [
+        "window_valid",
+        "window_index",
         "segmentations",
         "inactive_speakers",
-        "speaker_counts",
         "embeddings",
         "train_embeddings",
         "train_features",
         "normalized_train_embeddings",
+        "state_out",
     ]
     BACKEND_INPUTS = [
         "embeddings",
@@ -665,7 +758,6 @@ class Community1DevicePipeline:
         "train_features",
         "inactive_speakers",
         "segmentations",
-        "speaker_counts",
         "initial_clusters",
         "initial_cluster_ids",
         "override_centroid_weights",
@@ -677,8 +769,15 @@ class Community1DevicePipeline:
         "regular_diarization",
         "exclusive_diarization",
     ]
-    FRONTEND_HOST_OUTPUTS = frozenset()
     BACKEND_HOST_OUTPUTS = frozenset(BACKEND_OUTPUTS)
+    AHC_INPUTS = [
+        "normalized_train_embeddings",
+        "threshold",
+    ]
+    AHC_OUTPUTS = [
+        "initial_clusters",
+        "initial_cluster_ids",
+    ]
 
     def __init__(
         self,
@@ -687,44 +786,164 @@ class Community1DevicePipeline:
         frontend_metadata: dict,
         backend_metadata: dict,
         device_type: str,
+        ahc_session: ort.InferenceSession | None = None,
+        ahc_metadata: dict | None = None,
     ):
         self.frontend_session = frontend_session
         self.backend_session = backend_session
+        self.ahc_session = ahc_session
         self.frontend_binding = frontend_session.io_binding()
         self.backend_binding = backend_session.io_binding()
+        self.ahc_binding = (
+            ahc_session.io_binding() if ahc_session is not None else None
+        )
         self.device_type = device_type
         self.run_options = create_run_options()
-        self.sample_rate = int(frontend_metadata["sample_rate"])
-        self.embedding_dimension = int(frontend_metadata["embedding_dimension"])
-        self.plda_dimension = int(frontend_metadata["plda_dimension"])
+        self.sample_rate = metadata_count(frontend_metadata, "sample_rate")
+        self.num_samples = metadata_count(frontend_metadata, "num_samples")
+        self.hop_samples = metadata_count(frontend_metadata, "hop_samples")
+        self.warmup_hops = metadata_count(frontend_metadata, "warmup_hops")
+        self.flush_hops = metadata_count(frontend_metadata, "flush_hops", 0)
+        self.state_size = metadata_count(frontend_metadata, "state_size")
+        self.max_stream_steps = metadata_count(frontend_metadata, "max_stream_steps")
+        exhausted_raw = frontend_metadata.get("counter_exhausted_window_index", -1)
+        if (
+            isinstance(exhausted_raw, bool)
+            or not isinstance(exhausted_raw, (int, Decimal))
+            or int(exhausted_raw) != exhausted_raw
+            or not np.iinfo(np.int32).min <= exhausted_raw < 0
+        ):
+            raise ValueError("Invalid counter_exhausted_window_index metadata")
+        self.counter_exhausted_window_index = int(exhausted_raw)
+        self.num_frames = metadata_count(frontend_metadata, "num_frames")
+        self.num_local_speakers = metadata_count(backend_metadata, "num_local_speakers")
+        self.embedding_dimension = metadata_count(frontend_metadata, "embedding_dimension")
+        self.plda_dimension = metadata_count(frontend_metadata, "plda_dimension")
+        self.ahc_threshold = np.float32(str(backend_metadata["ahc_threshold"]))
+        if not np.isfinite(self.ahc_threshold) or self.ahc_threshold <= 0:
+            raise ValueError("Invalid float32 AHC threshold")
+        state_dtype = {
+            value.name: _ORT_TENSOR_DTYPES.get(value.type)
+            for value in frontend_session.get_inputs()
+        }.get("state_in")
+        if state_dtype not in (np.float32, np.float16):
+            raise ValueError("Invalid frontend input dtype: state_in")
+        self.state_dtype = state_dtype
+        counter_precision_raw = frontend_metadata.get("counter_precision")
+        if counter_precision_raw is None:
+            counter_dtype = (
+                np.float16
+                if frontend_metadata.get("internal_precision") == "float16"
+                else self.state_dtype
+            )
+        elif counter_precision_raw == "float32":
+            counter_dtype = np.float32
+        elif counter_precision_raw == "float16":
+            counter_dtype = np.float16
+        else:
+            raise ValueError(
+                f"Unsupported counter_precision in frontend metadata: {counter_precision_raw!r}"
+            )
+        self.counter_dtype = counter_dtype
+        # The step counter lives in the state tensor; bound by both public state and internal counter precision.
+        self.max_stream_steps = min(
+            self.max_stream_steps,
+            int(2 / np.finfo(self.state_dtype).eps),
+            int(2 / np.finfo(self.counter_dtype).eps),
+        )
+        if (self.num_samples % self.hop_samples or
+                self.warmup_hops != self.num_samples // self.hop_samples - 1 + self.flush_hops or
+                not self.warmup_hops < self.max_stream_steps):
+            raise ValueError("Inconsistent streaming geometry or counter horizon")
         receptive_field = backend_metadata["receptive_field"]
         self.frame_grid = FrameGrid(
             start=float(receptive_field["start"]),
             duration=float(receptive_field["duration"]),
             step=float(receptive_field["step"]),
         )
+        if (not all(math.isfinite(value) for value in (self.frame_grid.start, self.frame_grid.duration,
+                                                     self.frame_grid.step)) or
+                self.frame_grid.start != 0 or not 0 < self.frame_grid.step <= self.frame_grid.duration):
+            raise ValueError("Invalid segmentation frame grid")
 
         self._validate_session(
-            frontend_session, ["waveform"], self.FRONTEND_OUTPUTS
+            frontend_session, self.FRONTEND_INPUTS, self.FRONTEND_OUTPUTS
         )
         self._validate_session(
             backend_session, self.BACKEND_INPUTS, self.BACKEND_OUTPUTS
         )
-        frontend_input = frontend_session.get_inputs()[0]
-        self.frontend_input = frontend_input
+        frontend_inputs = {
+            value.name: value for value in frontend_session.get_inputs()
+        }
+        self.frontend_hop_input = frontend_inputs["waveform_hop"]
         self.backend_inputs = {
             value.name: value for value in backend_session.get_inputs()
         }
-        self.model_inputs = {
-            frontend_input.name: frontend_input,
-            **self.backend_inputs,
-        }
-        self.input_dtype = resolve_audio_dtype(
-            frontend_input.type, frontend_metadata
+        self.ahc_inputs = (
+            {value.name: value for value in ahc_session.get_inputs()}
+            if ahc_session is not None
+            else {}
         )
+        self.model_inputs = {
+            **frontend_inputs,
+            **self.backend_inputs,
+            **self.ahc_inputs,
+        }
+        if ahc_session is not None:
+            self._validate_session(
+                ahc_session, self.AHC_INPUTS, self.AHC_OUTPUTS
+            )
+            validate_runtime_shape(self.ahc_inputs["threshold"], (1,))
+            if (
+                self.ahc_inputs["normalized_train_embeddings"].type
+                not in _FLOAT_TYPES
+                or self.ahc_inputs["threshold"].type not in _FLOAT_TYPES
+            ):
+                raise ValueError("Invalid AHC input dtype.")
+            ahc_emb_shape = self.ahc_inputs[
+                "normalized_train_embeddings"
+            ].shape
+            if (
+                len(ahc_emb_shape) != 2
+                or ahc_emb_shape[1] != self.embedding_dimension
+            ):
+                raise ValueError(
+                    "AHC input shape disagrees with embedding_dimension."
+                )
+            if (
+                ahc_metadata is not None
+                and metadata_count(ahc_metadata, "embedding_dimension")
+                != self.embedding_dimension
+            ):
+                raise ValueError(
+                    "Embedding and AHC metadata dimensions disagree."
+                )
+        self.input_dtype = resolve_audio_dtype(
+            self.frontend_hop_input.type, frontend_metadata
+        )
+        validate_runtime_shape(self.frontend_hop_input, (1, 1, self.hop_samples))
+        validate_runtime_shape(frontend_inputs["valid_samples"], (1,))
+        validate_runtime_shape(frontend_inputs["state_in"], (1, self.state_size))
+        if frontend_inputs["valid_samples"].type != "tensor(int32)":
+            raise ValueError("Invalid frontend input dtype: valid_samples")
+        frontend_outputs = {
+            value.name: value for value in frontend_session.get_outputs()
+        }
+        self._frontend_dtypes = {
+            name: numpy_dtype_from_onnx_type(frontend_outputs[name].type)
+            for name in (
+                "segmentations",
+                "embeddings",
+                "train_embeddings",
+                "train_features",
+                "normalized_train_embeddings",
+                "state_out",
+            )
+        }
+        if self._frontend_dtypes["state_out"] != self.state_dtype:
+            raise ValueError("Frontend state_in and state_out dtypes disagree.")
         if (
-            int(frontend_metadata["num_frames"])
-            != int(frontend_metadata["mask_num_frames"])
+            self.num_frames != int(frontend_metadata["mask_num_frames"])
         ):
             raise ValueError("Segmentation and embedding frame grids disagree.")
         if (
@@ -740,16 +959,100 @@ class Community1DevicePipeline:
         self._device_input_cache: dict[
             str, tuple[tuple[int, ...], np.dtype, ort.OrtValue]
         ] = {}
-        self._waveform_buffer: np.ndarray | None = None
+        self._hop_array = np.zeros(
+            (1, 1, self.hop_samples), dtype=self.input_dtype
+        )
+        self._hop_value = create_device_value(self._hop_array, self.device_type)
+        self._zero_state_array = np.zeros(
+            (1, self.state_size), dtype=self.state_dtype
+        )
+        self._state_arrays = [np.zeros((1, self.state_size), dtype=self.state_dtype) for _ in range(4)]
+        self._state_values = [
+            create_device_value(arr, self.device_type)
+            for arr in self._state_arrays
+        ]
+        self._valid_samples_array = np.zeros((1,), dtype=np.int32)
+        self._valid_samples_value = create_device_value(
+            self._valid_samples_array, self.device_type
+        )
+        self._out_window_valid = np.zeros((1,), dtype=np.bool_)
+        self._out_window_index = np.zeros((1,), dtype=np.int32)
+        self._out_segmentations = np.zeros(
+            (1, self.num_frames, self.num_local_speakers),
+            dtype=self._frontend_dtypes["segmentations"],
+        )
+        self._out_inactive = np.zeros(
+            (1, self.num_local_speakers), dtype=np.bool_
+        )
+        self._out_embeddings = np.zeros(
+            (1, self.num_local_speakers, self.embedding_dimension),
+            dtype=self._frontend_dtypes["embeddings"],
+        )
+        self._fixed_host_outputs = {
+            "window_valid": ort.OrtValue.ortvalue_from_numpy(
+                self._out_window_valid, "cpu", 0
+            ),
+            "window_index": ort.OrtValue.ortvalue_from_numpy(
+                self._out_window_index, "cpu", 0
+            ),
+            "segmentations": ort.OrtValue.ortvalue_from_numpy(
+                self._out_segmentations, "cpu", 0
+            ),
+            "inactive_speakers": ort.OrtValue.ortvalue_from_numpy(
+                self._out_inactive, "cpu", 0
+            ),
+            "embeddings": ort.OrtValue.ortvalue_from_numpy(
+                self._out_embeddings, "cpu", 0
+            ),
+        }
+        self._dynamic_output_names = (
+            "train_embeddings",
+            "train_features",
+            "normalized_train_embeddings",
+        )
+        self._bound_destinations: dict[int, dict[str, ort.OrtValue]] = {}
+        self._live_bindings = (
+            self._make_frontend_binding(0, 1),
+            self._make_frontend_binding(1, 0),
+        )
+        self._scratch_first_bindings = (
+            self._make_frontend_binding(0, 2),
+            self._make_frontend_binding(1, 2),
+        )
+        self._scratch_chain_bindings = (self._make_frontend_binding(2, 3), self._make_frontend_binding(3, 2))
+        self._stream_parity = 0
+        self._stream_steps = 0
+
+        self._seg_windows_buf = np.empty(
+            (0, self.num_frames, self.num_local_speakers),
+            dtype=self._frontend_dtypes["segmentations"],
+        )
+        self._inact_windows_buf = np.empty(
+            (0, self.num_local_speakers), dtype=np.bool_
+        )
+        self._emb_windows_buf = np.empty(
+            (0, self.num_local_speakers, self.embedding_dimension),
+            dtype=self._frontend_dtypes["embeddings"],
+        )
+        self._train_embeddings_buf = np.empty(
+            (0, self.embedding_dimension), self._frontend_dtypes["train_embeddings"]
+        )
+        self._train_features_buf = np.empty(
+            (0, self.plda_dimension), self._frontend_dtypes["train_features"]
+        )
+        self._normalized_buf = np.empty(
+            (0, self.embedding_dimension),
+            self._frontend_dtypes["normalized_train_embeddings"],
+        )
+        self._batch_output_values = []
+
         self._override_weights_buffer: np.ndarray | None = None
         self._cluster_indices: np.ndarray | None = None
         self._turn_state_buffer = np.empty(0, dtype=np.bool_)
         self._turn_change_buffer = np.empty(0, dtype=np.bool_)
         self._fallback_centroid_buffer = np.empty(
             resolve_tensor_shape(self.backend_inputs["train_embeddings"], 1),
-            dtype=numpy_dtype_from_onnx_type(
-                self.backend_inputs["train_embeddings"].type
-            ),
+            dtype=np.float32,
         )
         self._fallback_finite_mask = np.empty(0, dtype=np.bool_)
         self._fallback_finite_scratch = np.empty(
@@ -775,6 +1078,19 @@ class Community1DevicePipeline:
         )
         self._fallback_features_value = self._constant_input_value(
             "train_features", (1,), 0
+        )
+        self._ahc_threshold_value = (
+            create_device_value(
+                np.asarray(
+                    [self.ahc_threshold],
+                    dtype=numpy_dtype_from_onnx_type(
+                        self.ahc_inputs["threshold"].type
+                    ),
+                ),
+                self.device_type,
+            )
+            if self.ahc_session is not None
+            else None
         )
 
     @staticmethod
@@ -892,9 +1208,299 @@ class Community1DevicePipeline:
             self._turn_change_buffer,
         )
 
+    def _make_frontend_binding(
+        self, state_in_slot: int, state_out_slot: int
+    ) -> ort.IOBinding:
+        binding = self.frontend_session.io_binding()
+        binding.bind_ortvalue_input("waveform_hop", self._hop_value)
+        binding.bind_ortvalue_input(
+            "valid_samples", self._valid_samples_value
+        )
+        binding.bind_ortvalue_input(
+            "state_in", self._state_values[state_in_slot]
+        )
+        for name, ort_val in self._fixed_host_outputs.items():
+            binding.bind_ortvalue_output(name, ort_val)
+        for name in self._dynamic_output_names:
+            binding.bind_output(name, "cpu", 0)
+        binding.bind_ortvalue_output(
+            "state_out", self._state_values[state_out_slot]
+        )
+        self._bound_destinations[id(binding)] = self._fixed_host_outputs
+        return binding
+
+    def _exec_frontend_binding(
+        self, binding: ort.IOBinding, destination: dict[str, ort.OrtValue] | None = None
+    ) -> list[ort.OrtValue]:
+        target_map = self._fixed_host_outputs if destination is None else destination
+        binding_id = id(binding)
+        if self._bound_destinations.get(binding_id) is not target_map:
+            for name in self.FRONTEND_OUTPUTS[2:5]:
+                binding.bind_ortvalue_output(name, target_map[name])
+            self._bound_destinations[binding_id] = target_map
+        for name in self._dynamic_output_names:
+            binding.bind_output(name, "cpu", 0)
+        self.frontend_session.run_with_iobinding(
+            binding, run_options=self.run_options
+        )
+        return binding.get_outputs()
+
+    def _load_hop_buffer(
+        self, pcm16: np.ndarray | None, start: int = 0, valid_override: int | None = None
+    ) -> None:
+        flat_hop = self._hop_array.reshape(-1)
+        if pcm16 is None:
+            valid = 0
+        elif valid_override is not None:
+            if (type(valid_override) is not int or not 0 <= valid_override <= self.hop_samples or
+                    valid_override > max(0, pcm16.size - start)):
+                raise ValueError("Invalid or truncated hop input")
+            valid = valid_override
+        else:
+            valid = max(0, min(self.hop_samples, pcm16.size - start))
+
+        if valid > 0 and pcm16 is not None:
+            chunk = pcm16[start : start + valid]
+            if self.input_dtype == np.int16:
+                flat_hop[:valid] = chunk
+            else:
+                np.multiply(
+                    chunk,
+                    PCM16_SCALE,
+                    out=flat_hop[:valid],
+                    casting="unsafe",
+                )
+        if valid < self.hop_samples:
+            flat_hop[valid:] = 0
+        self._valid_samples_array[0] = valid
+        if self.device_type != "cpu":
+            self._hop_value.update_inplace(self._hop_array)
+            self._valid_samples_value.update_inplace(self._valid_samples_array)
+
+    def reset_stream(self) -> None:
+        self._stream_parity = 0
+        self._stream_steps = 0
+        if self.device_type == "cpu":
+            self._state_arrays[0].fill(0.0)
+        else:
+            self._state_values[0].update_inplace(self._zero_state_array)
+
+    def allocate_window_slot(self) -> tuple[dict[str, np.ndarray], dict[str, ort.OrtValue]]:
+        """Allocate a reusable strong-owned fixed-output window slot and its precreated OrtValue views."""
+        arrays = {
+            "segmentations": np.empty_like(self._out_segmentations),
+            "inactive_speakers": np.empty_like(self._out_inactive),
+            "embeddings": np.empty_like(self._out_embeddings),
+        }
+        return arrays, {name: ort.OrtValue.ortvalue_from_numpy(values) for name, values in arrays.items()}
+
+    def _owned_window_destination(self):
+        return self.allocate_window_slot()
+
+    def _window_result(self, outputs, arrays):
+        return {"window_index": int(self._out_window_index[0]),
+                **{name: arrays[name][0] for name in self.FRONTEND_OUTPUTS[2:5]},
+                **{name: outputs[index].numpy() for index, name in enumerate(self._dynamic_output_names, 5)}}
+
+    def _verify_step_window(self, step: int) -> bool:
+        valid = bool(self._out_window_valid[0])
+        win_idx = int(self._out_window_index[0])
+        if step < self.warmup_hops:
+            if valid or win_idx != self.counter_exhausted_window_index:
+                raise RuntimeError("Unexpected streaming output during warmup")
+            return False
+        expected_index = step - self.warmup_hops
+        if (
+            not valid
+            or win_idx == self.counter_exhausted_window_index
+            or win_idx != expected_index
+        ):
+            raise RuntimeError("Unexpected streaming output index")
+        return True
+
+    def step_hop_into(
+        self,
+        pcm16_hop: np.ndarray,
+        slot: tuple[dict[str, np.ndarray], dict[str, ort.OrtValue]],
+        valid_samples: int | None = None,
+    ) -> dict[str, np.ndarray | int] | None:
+        """Run one streaming hop directly into a caller-reused prebound window slot with zero fixed-output allocation."""
+        if pcm16_hop.dtype != np.int16 or pcm16_hop.ndim != 1 or pcm16_hop.size > self.hop_samples:
+            raise ValueError("Streaming input must be a mono PCM16 hop")
+        step = self._stream_steps
+        if step >= self.max_stream_steps:
+            raise ValueError("Streaming counter horizon exhausted; reset at a committed boundary")
+        self._load_hop_buffer(pcm16_hop, 0, valid_samples)
+        arrays, destination = slot if step >= self.warmup_hops else (None, None)
+        outputs = self._exec_frontend_binding(
+            self._live_bindings[self._stream_parity], destination
+        )
+        self._stream_parity ^= 1
+        self._stream_steps = step + 1
+        if not self._verify_step_window(step):
+            return None
+        return self._window_result(outputs, arrays)
+
+    def step_hop(
+        self, pcm16_hop: np.ndarray, valid_samples: int | None = None
+    ) -> dict[str, np.ndarray | int] | None:
+        """Run one streaming hop with zero-copy state_out -> state_in ping-pong IOBinding."""
+        if pcm16_hop.dtype != np.int16 or pcm16_hop.ndim != 1 or pcm16_hop.size > self.hop_samples:
+            raise ValueError("Streaming input must be a mono PCM16 hop")
+        step = self._stream_steps
+        if step >= self.max_stream_steps:
+            raise ValueError("Streaming counter horizon exhausted; reset at a committed boundary")
+        self._load_hop_buffer(pcm16_hop, 0, valid_samples)
+        arrays, destination = self._owned_window_destination() if step >= self.warmup_hops else (None, None)
+        outputs = self._exec_frontend_binding(
+            self._live_bindings[self._stream_parity], destination
+        )
+        self._stream_parity ^= 1
+        self._stream_steps = step + 1
+        if not self._verify_step_window(step):
+            return None
+        return self._window_result(outputs, arrays)
+
+    def flush_lookahead(
+        self, commit: bool = True
+    ) -> list[dict[str, np.ndarray | int]]:
+        """Drain lookahead windows; commit=False branches into scratch state without mutating live state."""
+        if self._stream_steps + self.flush_hops > self.max_stream_steps:
+            raise ValueError("Flush exceeds exact streaming counter horizon")
+        emitted: list[dict[str, np.ndarray | int]] = []
+        self._load_hop_buffer(None)
+        if commit:
+            for _ in range(self.flush_hops):
+                step = self._stream_steps
+                arrays, destination = self._owned_window_destination() if step >= self.warmup_hops else (None, None)
+                outputs = self._exec_frontend_binding(
+                    self._live_bindings[self._stream_parity], destination
+                )
+                self._stream_parity ^= 1
+                self._stream_steps = step + 1
+                if self._verify_step_window(step):
+                    emitted.append(self._window_result(outputs, arrays))
+            return emitted
+
+        if self.flush_hops <= 0:
+            return emitted
+        bindings = (
+            self._scratch_first_bindings[self._stream_parity],
+                        *(self._scratch_chain_bindings[index % len(self._scratch_chain_bindings)]
+                            for index in range(self.flush_hops - 1)),
+        )
+        for index, binding in enumerate(bindings):
+            step = self._stream_steps + index
+            arrays, destination = self._owned_window_destination() if step >= self.warmup_hops else (None, None)
+            outputs = self._exec_frontend_binding(binding, destination)
+            if self._verify_step_window(step):
+                emitted.append(self._window_result(outputs, arrays))
+        return emitted
+
+    def _run_streaming_frontend(
+        self, pcm16: np.ndarray
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        total_samples = pcm16.size
+        if pcm16.dtype != np.int16 or pcm16.ndim != 1:
+            raise ValueError("Audio must be mono PCM16")
+        num_windows = 0 if not total_samples else max(0, -(-(total_samples - self.num_samples) // self.hop_samples)) + 1
+        total_hops = num_windows + self.warmup_hops
+        if total_hops > self.max_stream_steps:
+            raise ValueError("File exceeds exact streaming counter horizon")
+
+        if self._seg_windows_buf.shape[0] < num_windows:
+            self._seg_windows_buf = np.empty(
+                (num_windows, self.num_frames, self.num_local_speakers),
+                dtype=self._frontend_dtypes["segmentations"],
+            )
+            self._inact_windows_buf = np.empty(
+                (num_windows, self.num_local_speakers), dtype=np.bool_
+            )
+            self._emb_windows_buf = np.empty(
+                (
+                    num_windows,
+                    self.num_local_speakers,
+                    self.embedding_dimension,
+                ),
+                dtype=self._frontend_dtypes["embeddings"],
+            )
+            max_rows = num_windows * self.num_local_speakers
+            self._train_embeddings_buf = np.empty(
+                (max_rows, self.embedding_dimension),
+                self._frontend_dtypes["train_embeddings"],
+            )
+            self._train_features_buf = np.empty(
+                (max_rows, self.plda_dimension),
+                self._frontend_dtypes["train_features"],
+            )
+            self._normalized_buf = np.empty(
+                (max_rows, self.embedding_dimension),
+                self._frontend_dtypes["normalized_train_embeddings"],
+            )
+            self._batch_output_values = [
+                {"segmentations": ort.OrtValue.ortvalue_from_numpy(self._seg_windows_buf[index:index + 1]),
+                 "inactive_speakers": ort.OrtValue.ortvalue_from_numpy(self._inact_windows_buf[index:index + 1]),
+                 "embeddings": ort.OrtValue.ortvalue_from_numpy(self._emb_windows_buf[index:index + 1])}
+                for index in range(num_windows)
+            ]
+        seg_windows = self._seg_windows_buf[:num_windows]
+        inact_windows = self._inact_windows_buf[:num_windows]
+        emb_windows = self._emb_windows_buf[:num_windows]
+
+        self.reset_stream()
+
+        emitted = 0
+        rows = 0
+        for hop in range(total_hops):
+            self._load_hop_buffer(pcm16, hop * self.hop_samples)
+            target_index = hop - self.warmup_hops
+            destination = self._batch_output_values[target_index] if target_index >= 0 else None
+            outputs = self._exec_frontend_binding(
+                self._live_bindings[self._stream_parity], destination
+            )
+            self._stream_parity ^= 1
+            self._stream_steps += 1
+
+            if not self._verify_step_window(hop):
+                continue
+            win_idx = int(self._out_window_index[0])
+            if win_idx != emitted:
+                raise RuntimeError("Unexpected streaming output index")
+            emitted += 1
+
+            tr_emb = outputs[5].numpy()
+            stop = rows + tr_emb.shape[0]
+            self._train_embeddings_buf[rows:stop] = tr_emb
+            self._train_features_buf[rows:stop] = outputs[6].numpy()
+            self._normalized_buf[rows:stop] = outputs[7].numpy()
+            rows = stop
+
+        if emitted != num_windows:
+            raise RuntimeError(
+                f"Expected {num_windows} emitted diarization windows, got {emitted}."
+            )
+
+        return (
+            seg_windows,
+            inact_windows,
+            emb_windows,
+            self._train_embeddings_buf[:rows],
+            self._train_features_buf[:rows],
+            self._normalized_buf[:rows],
+        )
+
     def _run_backend(
         self,
-        frontend_outputs: list[ort.OrtValue],
+        embeddings: ort.OrtValue,
+        inactive_speakers: ort.OrtValue,
+        segmentations: ort.OrtValue,
         train_embeddings: ort.OrtValue,
         train_features: ort.OrtValue,
         initial_clusters: ort.OrtValue,
@@ -907,12 +1513,11 @@ class Community1DevicePipeline:
         return run_iobinding(
             self.backend_session,
             {
-                "embeddings": frontend_outputs[3],
+                "embeddings": embeddings,
                 "train_embeddings": train_embeddings,
                 "train_features": train_features,
-                "inactive_speakers": frontend_outputs[1],
-                "segmentations": frontend_outputs[0],
-                "speaker_counts": frontend_outputs[2],
+                "inactive_speakers": inactive_speakers,
+                "segmentations": segmentations,
                 "initial_clusters": initial_clusters,
                 "initial_cluster_ids": initial_cluster_ids,
                 "override_centroid_weights": override_centroid_weights,
@@ -933,6 +1538,10 @@ class Community1DevicePipeline:
         min_speakers: int | None,
         max_speakers: int | None,
     ) -> DiarizationResult:
+        if audio.sample_rate != self.sample_rate:
+            raise ValueError("Audio sample rate disagrees with model metadata")
+        if not audio.waveform.size:
+            return DiarizationResult([], [], np.empty((0, self.embedding_dimension), np.float32))
         bounds_requested = any(
             value is not None
             for value in (num_speakers, min_speakers, max_speakers)
@@ -940,37 +1549,39 @@ class Community1DevicePipeline:
         num_speakers, minimum, maximum = set_speaker_bounds(
             num_speakers, min_speakers, max_speakers
         )
-        waveform = prepare_waveform_input(
-            audio.waveform, self.frontend_input, self._waveform_buffer
-        )
-        if self.input_dtype != np.int16:
-            self._waveform_buffer = waveform
-        waveform_value = self._device_input("waveform", waveform)
+        (
+            seg_windows,
+            inact_windows,
+            emb_windows,
+            train_emb_np,
+            train_feat_np,
+            normalized,
+        ) = self._run_streaming_frontend(audio.waveform)
 
-        frontend_outputs = run_iobinding(
-            self.frontend_session,
-            {"waveform": waveform_value},
-            self.device_type,
-            self.run_options,
-            self.FRONTEND_HOST_OUTPUTS,
-            self.frontend_binding,
-            self.FRONTEND_OUTPUTS,
-        )
+        embeddings_value = self._device_input("embeddings", emb_windows)
+        inactive_value = self._device_input("inactive_speakers", inact_windows)
+        segmentations_value = self._device_input("segmentations", seg_windows)
 
-        num_training_embeddings = frontend_outputs[4].shape()[0]
+        num_training_embeddings = train_emb_np.shape[0]
         if num_training_embeddings < 2:
             if num_training_embeddings == 0:
                 train_embeddings = self._device_input(
                     "train_embeddings",
-                    self._fallback_centroid(frontend_outputs[3].numpy()),
+                    self._fallback_centroid(emb_windows),
                     cache_key="fallback_centroid",
                 )
                 train_features = self._fallback_features_value
             else:
-                train_embeddings = frontend_outputs[4]
-                train_features = frontend_outputs[5]
+                train_embeddings = self._device_input(
+                    "train_embeddings", train_emb_np
+                )
+                train_features = self._device_input(
+                    "train_features", train_feat_np
+                )
             backend_outputs = self._run_backend(
-                frontend_outputs,
+                embeddings_value,
+                inactive_value,
+                segmentations_value,
                 train_embeddings,
                 train_features,
                 self._fallback_initial_value,
@@ -981,21 +1592,50 @@ class Community1DevicePipeline:
                 host_outputs=True,
             )
         else:
-            normalized = frontend_outputs[6].numpy()
-            initial_clusters = initialize_clusters(normalized)
-            initial_value = self._device_input(
-                "initial_clusters", initial_clusters
+            train_embeddings_value = self._device_input(
+                "train_embeddings", train_emb_np
             )
-            initial_cluster_ids = np.arange(
-                int(initial_clusters.max()) + 1, dtype=np.int32
+            train_features_value = self._device_input(
+                "train_features", train_feat_np
             )
-            initial_cluster_ids_value = self._device_input(
-                "initial_cluster_ids", initial_cluster_ids
-            )
+            if self.ahc_session is not None:
+                ahc_outputs = run_iobinding(
+                    self.ahc_session,
+                    {
+                        "normalized_train_embeddings": self._device_input(
+                            "normalized_train_embeddings", normalized
+                        ),
+                        "threshold": self._ahc_threshold_value,
+                    },
+                    self.device_type,
+                    self.run_options,
+                    frozenset(),
+                    self.ahc_binding,
+                    self.AHC_OUTPUTS,
+                )
+                initial_value, initial_cluster_ids_value = (
+                    ahc_outputs[0],
+                    ahc_outputs[1],
+                )
+            else:
+                initial_clusters = initialize_clusters(
+                    normalized, self.ahc_threshold
+                )
+                initial_value = self._device_input(
+                    "initial_clusters", initial_clusters
+                )
+                initial_cluster_ids = np.arange(
+                    int(initial_clusters.max()) + 1, dtype=np.int32
+                )
+                initial_cluster_ids_value = self._device_input(
+                    "initial_cluster_ids", initial_cluster_ids
+                )
             backend_outputs = self._run_backend(
-                frontend_outputs,
-                frontend_outputs[4],
-                frontend_outputs[5],
+                embeddings_value,
+                inactive_value,
+                segmentations_value,
+                train_embeddings_value,
+                train_features_value,
                 initial_value,
                 initial_cluster_ids_value,
                 self._empty_override_value(num_training_embeddings),
@@ -1018,7 +1658,7 @@ class Community1DevicePipeline:
                     n_init=3,
                     random_state=42,
                     copy_x=False,
-                ).fit_predict(normalized)
+                ).fit_predict(normalized.astype(np.float32, copy=False))
                 weights_shape = (num_training_embeddings, target_clusters)
                 weights_shape = resolve_tensor_shape(
                     self.backend_inputs["override_centroid_weights"],
@@ -1050,9 +1690,11 @@ class Community1DevicePipeline:
                     casting="unsafe",
                 )
                 backend_outputs = self._run_backend(
-                    frontend_outputs,
-                    frontend_outputs[4],
-                    frontend_outputs[5],
+                    embeddings_value,
+                    inactive_value,
+                    segmentations_value,
+                    train_embeddings_value,
+                    train_features_value,
                     initial_value,
                     initial_cluster_ids_value,
                     self._device_input("override_centroid_weights", weights),
@@ -1065,6 +1707,11 @@ class Community1DevicePipeline:
         regular_turns, exclusive_turns, centroids = label_turns(
             regular, exclusive, backend_outputs[0].numpy()
         )
+        duration = audio.waveform.size / self.sample_rate
+        regular_turns = [SpeechTurn(max(0.0, turn.start), min(duration, turn.end), turn.speaker)
+                         for turn in regular_turns if max(0.0, turn.start) < min(duration, turn.end)]
+        exclusive_turns = [SpeechTurn(max(0.0, turn.start), min(duration, turn.end), turn.speaker)
+                           for turn in exclusive_turns if max(0.0, turn.start) < min(duration, turn.end)]
         return DiarizationResult(
             diarization=regular_turns,
             exclusive_diarization=exclusive_turns,
@@ -1114,20 +1761,42 @@ def parse_args() -> argparse.Namespace:
         default=ONNX_MODEL_DIR,
         help="Directory containing the merged Community-1 ONNX models.",
     )
+    parser.add_argument(
+        "--ahc-backend",
+        choices=("auto", "onnx", "scipy"),
+        default=AHC_BACKEND,
+        help="Run AHC initial clustering via ONNX session or host SciPy.",
+    )
     return parser.parse_args()
 
 
-def main(model_dir: Path) -> None:
+def main(model_dir: Path, ahc_backend: str = AHC_BACKEND) -> None:
     positive_integer(NUM_SPEAKERS, "num speakers")
     positive_integer(MIN_SPEAKERS, "min speakers")
     positive_integer(MAX_SPEAKERS, "max speakers")
+    if ahc_backend not in {"auto", "onnx", "scipy"}:
+        raise ValueError(f"Unsupported ahc_backend: {ahc_backend!r}")
 
     model_dir = model_dir.expanduser().resolve()
     metadata_path, package_manifest = read_package_metadata(model_dir)
+    manifest_components = list(package_manifest["models"])
     model_paths = {
         component: resolve_model_path(model_dir, component)
-        for component in MODEL_NAMES
+        for component in manifest_components
     }
+    standalone_ahc_path = model_dir / OPTIONAL_MODEL_NAMES["ahc"]
+    if "ahc" not in model_paths and ahc_backend in {"auto", "onnx"}:
+        if standalone_ahc_path.is_file():
+            model_paths["ahc"] = standalone_ahc_path
+        elif ahc_backend == "onnx":
+            raise FileNotFoundError(
+                f"Requested --ahc-backend=onnx, but {standalone_ahc_path} does not exist."
+            )
+    elif ahc_backend == "onnx" and "ahc" not in model_paths:
+        raise FileNotFoundError(
+            f"Requested --ahc-backend=onnx, but {standalone_ahc_path} does not exist."
+        )
+
     providers, provider_options, device_type = resolve_providers(
         ORT_ACCELERATE_PROVIDERS
     )
@@ -1140,8 +1809,17 @@ def main(model_dir: Path) -> None:
         for component in sessions
     }
     validate_package_metadata(package_manifest, model_paths, metadata)
+    active_ahc_session = (
+        None if ahc_backend == "scipy" else sessions.get("ahc")
+    )
+    active_ahc_metadata = (
+        None if ahc_backend == "scipy" else metadata.get("ahc")
+    )
     print(f"\nUsable Providers: {sessions['frontend'].get_providers()}")
     print(f"OrtValue Device: {device_type}:{DEVICE_ID}")
+    print(
+        f"AHC Backend: {'onnx' if active_ahc_session is not None else 'scipy'}"
+    )
     print(f"Metadata: {metadata_path}")
     for component, path in model_paths.items():
         print(f"{component.title()}: {path}")
@@ -1152,6 +1830,8 @@ def main(model_dir: Path) -> None:
         metadata["frontend"],
         metadata["backend"],
         device_type,
+        ahc_session=active_ahc_session,
+        ahc_metadata=active_ahc_metadata,
     )
     audio_path = TEST_AUDIO.expanduser().resolve()
     audio = load_audio(audio_path, pipeline.sample_rate)
@@ -1200,4 +1880,5 @@ def main(model_dir: Path) -> None:
 
 
 if __name__ == "__main__":
-    main(parse_args().model_dir)
+    _args = parse_args()
+    main(_args.model_dir, ahc_backend=_args.ahc_backend)
